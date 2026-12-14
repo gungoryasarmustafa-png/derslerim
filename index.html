@@ -158,7 +158,7 @@ label.lab{display:block;font-size:13px;font-weight:600;color:var(--muted);margin
 <script>
 'use strict';
 /* ================= Sabit bilgiler ================= */
-const SURUM = '1.8';
+const SURUM = '1.9';
 const SAATLER = {1:['08:30','09:10'],2:['09:25','10:05'],3:['10:20','11:00'],4:['11:15','11:55'],5:['12:25','13:05'],6:['13:20','14:00'],7:['14:15','14:55']};
 const PROGRAM = {
   1:{1:'5/D',2:'7/E',3:'7/A',5:'8/A',6:'7/C',7:'8/B'},
@@ -203,12 +203,12 @@ const DB = (() => {
   };
 })();
 
-const ANAHTARLAR = ['ogrenciler','notlar','yoklama','ogrNot','odevler','kaldik','benimPlan','sonYedek','yedeksiz','otoYedek','otoBekleyen'];
-const YEDEK_DISI = ['sonYedek','yedeksiz','otoYedek','otoBekleyen'];   // yedek dosyasına girmeyen durum bilgileri
+const ANAHTARLAR = ['ogrenciler','notlar','yoklama','ogrNot','odevler','kaldik','benimPlan','sonYedek','yedeksiz','otoYedek','otoBekleyen','listeSurum'];
+const YEDEK_DISI = ['sonYedek','yedeksiz','otoYedek','otoBekleyen','listeSurum'];   // yedek dosyasına girmeyen durum bilgileri
 const YEDEK_ANAHTARLAR = ANAHTARLAR.filter(k => !YEDEK_DISI.includes(k));
 const S = {};   // bellekteki veriler
 async function yukle() {
-  for (const k of ANAHTARLAR) S[k] = (await DB.get('kv', k)) ?? (k === 'odevler' ? [] : k === 'sonYedek' ? null : (k === 'yedeksiz' || k === 'otoBekleyen') ? false : {});
+  for (const k of ANAHTARLAR) S[k] = (await DB.get('kv', k)) ?? (k === 'odevler' ? [] : (k === 'sonYedek' || k === 'listeSurum') ? null : (k === 'yedeksiz' || k === 'otoBekleyen') ? false : {});
   S.fotoSayisi = await DB.count('foto');
 }
 function kaydet(k) {
@@ -700,6 +700,7 @@ GORUNUM.ayarlar = () => {
     <div class="h2">Öğrenci listeleri</div>
     <div class="card">${sinifSay ? `<b>${sinifSay}</b> şube, <b>${ogrSay}</b> öğrenci, <b>${S.fotoSayisi}</b> fotoğraf yüklü.` : 'Henüz liste yüklenmedi.'}
       <div class="btnrow"><button class="btn solid" onclick="listeYukle()">Liste dosyası yükle</button>
+      ${S.otoYedek?.url ? `<button class="btn" onclick="driveListeKontrol(true)">Drive'dan güncelle</button>` : ''}
       ${S.fotoSayisi ? `<button class="btn danger" onclick="fotolariSil()">Fotoğrafları sil</button>` : ''}</div></div>
     <div class="h2">Otomatik yedek (Google Drive)</div>
     <div class="card">${S.otoYedek?.url
@@ -721,16 +722,47 @@ async function jsonOku() {
   const f = await dosyaSec(); if (!f) return null;
   try { return JSON.parse(await f.text()); } catch { toast('Dosya okunamadı'); return null; }
 }
-async function listeYukle() {
-  const j = await jsonOku(); if (!j) return;
-  if (j.tur !== 'ogrenci-listesi' || !j.siniflar) return toast('Bu bir öğrenci listesi dosyası değil');
-  let foto = 0;
+// Yeni listeyi uygular. Notlar okul no ile tutulduğu için yerinde kalır;
+// şubesi değişen öğrencinin notu, öğrenci notları ve fotoğrafı yeni şubesine taşınır.
+async function listeUygula(j) {
+  const eskiSinif = {};
+  for (const [s, l] of Object.entries(S.ogrenciler)) for (const o of l) eskiSinif[o.no] = s;
+  let foto = 0, tasinan = 0, notDegisti = false, ogrNotDegisti = false;
   for (const [s, liste] of Object.entries(j.siniflar)) {
     S.ogrenciler[s] = liste.map(o => ({no: String(o.no), ad: o.ad}));
     for (const o of liste) if (o.foto) { await DB.set('foto', `${s}|${o.no}`, o.foto); foto++; }
   }
-  await kaydet('ogrenciler'); S.fotoSayisi = await DB.count('foto');
-  ciz(); toast(`${Object.keys(j.siniflar).length} şube yüklendi${foto ? `, ${foto} fotoğraf` : ''}`);
+  for (const [s, liste] of Object.entries(j.siniflar)) for (const o of liste) {
+    const no = String(o.no), es = eskiSinif[no];
+    if (!es || es === s || (S.ogrenciler[es] || []).some(x => x.no === no)) continue;
+    for (const d of Object.values(S.notlar)) if (d[es]?.[no] && !d[s]?.[no]) { (d[s] ||= {})[no] = d[es][no]; delete d[es][no]; notDegisti = true; }
+    if (S.ogrNot[`${es}|${no}`] && !S.ogrNot[`${s}|${no}`]) { S.ogrNot[`${s}|${no}`] = S.ogrNot[`${es}|${no}`]; delete S.ogrNot[`${es}|${no}`]; ogrNotDegisti = true; }
+    const f = await DB.get('foto', `${es}|${no}`);
+    if (f && !(await DB.get('foto', `${s}|${no}`))) { await DB.set('foto', `${s}|${no}`, f); await DB.del('foto', `${es}|${no}`); }
+    tasinan++;
+  }
+  await kaydet('ogrenciler'); if (notDegisti) await kaydet('notlar'); if (ogrNotDegisti) await kaydet('ogrNot');
+  S.fotoSayisi = await DB.count('foto');
+  return {sube: Object.keys(j.siniflar).length, foto, tasinan};
+}
+async function listeYukle() {
+  const j = await jsonOku(); if (!j) return;
+  if (j.tur !== 'ogrenci-listesi' || !j.siniflar) return toast('Bu bir öğrenci listesi dosyası değil');
+  const r = await listeUygula(j);
+  ciz(); toast(`${r.sube} şube yüklendi${r.foto ? `, ${r.foto} fotoğraf` : ''}`);
+}
+// Drive'daki "Derslerim Yedek" klasörüne güncel liste (ogrenci-listesi.json) konunca açılışta kendiliğinden alınır.
+async function driveListeKontrol(elle = false) {
+  const url = S.otoYedek?.url; if (!url) return elle && toast('Önce otomatik yedek adresini kaydedin');
+  try {
+    const j = await fetch(url).then(r => r.json());
+    if (!j.ok) throw new Error(j.hata || 'alınamadı');
+    if (!j.liste || j.liste.tur !== 'ogrenci-listesi' || !j.liste.siniflar) return elle && toast("Drive'da güncel liste yok");
+    if (j.surum === S.listeSurum) return elle && toast('Liste zaten güncel');
+    const r = await listeUygula(j.liste);
+    S.listeSurum = j.surum; await DB.set('kv', 'listeSurum', j.surum);
+    ciz(); toast(`Öğrenci listesi güncellendi (${r.sube} şube). Notlar korundu.`);
+  } catch (e) { if (elle) toast('Liste alınamadı: ' + (e.message === 'Failed to fetch' || e.message === 'Load failed' ? 'bağlantı kurulamadı' : e.message)); }
 }
 async function fotolariSil() { if (!confirm('Tüm öğrenci fotoğrafları bu telefondan silinsin mi?')) return; await DB.clear('foto'); S.fotoSayisi = 0; ciz(); toast('Fotoğraflar silindi'); }
 function yedekHatirlat() {
@@ -810,6 +842,7 @@ async function hepsiniSil() {
   if (S.otoBekleyen) otoYedekGonder();   // önceki açılışta gönderilemeyen değişiklik
   document.addEventListener('visibilitychange', () => { if (document.hidden && S.otoBekleyen) otoYedekGonder(); });
   git('bugun', {}, false);
+  driveListeKontrol();   // Drive'a yeni öğrenci listesi konduysa sessizce al
   setInterval(() => { if (yigin[yigin.length-1]?.v === 'bugun' && !$('#ov')) ciz(); }, 30000);
   if ('serviceWorker' in navigator && location.protocol === 'https:') navigator.serviceWorker.register('sw.js');
 })();
