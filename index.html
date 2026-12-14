@@ -158,7 +158,7 @@ label.lab{display:block;font-size:13px;font-weight:600;color:var(--muted);margin
 <script>
 'use strict';
 /* ================= Sabit bilgiler ================= */
-const SURUM = '1.4';
+const SURUM = '1.7';
 const SAATLER = {1:['08:30','09:10'],2:['09:25','10:05'],3:['10:20','11:00'],4:['11:15','11:55'],5:['12:25','13:05'],6:['13:20','14:00'],7:['14:15','14:55']};
 const PROGRAM = {
   1:{1:'5/D',2:'7/E',3:'7/A',5:'8/A',6:'7/C',7:'8/B'},
@@ -203,11 +203,11 @@ const DB = (() => {
   };
 })();
 
-const ANAHTARLAR = ['ogrenciler','notlar','yoklama','ogrNot','odevler','kaldik','benimPlan','sonYedek'];
-const YEDEK_ANAHTARLAR = ANAHTARLAR.filter(k => k !== 'sonYedek');
+const ANAHTARLAR = ['ogrenciler','notlar','yoklama','ogrNot','odevler','kaldik','benimPlan','sonYedek','yedeksiz'];
+const YEDEK_ANAHTARLAR = ANAHTARLAR.filter(k => k !== 'sonYedek' && k !== 'yedeksiz');
 const S = {};   // bellekteki veriler
 async function yukle() {
-  for (const k of ANAHTARLAR) S[k] = (await DB.get('kv', k)) ?? (k === 'odevler' ? [] : k === 'sonYedek' ? null : {});
+  for (const k of ANAHTARLAR) S[k] = (await DB.get('kv', k)) ?? (k === 'odevler' ? [] : k === 'sonYedek' ? null : k === 'yedeksiz' ? false : {});
   S.fotoSayisi = await DB.count('foto');
 }
 function kaydet(k) { return DB.set('kv', k, S[k]).catch(e => toast('Kaydedilemedi: ' + e.message)); }
@@ -263,11 +263,14 @@ const tablodan = (ad, sev, no) => ((window[ad] || {})[sev] || []).find(x => x[0]
 const basitKazanim = (sev, h) => h ? (tablodan('BASIT_KAZANIM', sev, haftaNo(h))?.[1] || kazanim(h)) : '';
 const oneri = (sev, h) => { const o = h && tablodan('ONERI', sev, haftaNo(h)); return o ? {e: o[1], m: o[2]} : null; };
 const benim = (sev, h) => h ? (S.benimPlan[sev]?.[haftaNo(h)] || null) : null;
+// Planda bir sonraki ders haftası (tatil haftaları planda olmadığı için atlanır)
+const sonrakiHafta = (sev, h) => { const l = (window.PLAN || {})[sev] || []; const i = l.indexOf(h); return i >= 0 ? (l[i + 1] || null) : null; };
 function haftaOzet(sinif, h) {
   if (!h) return `<div class="kz muted">Bu hafta planda ders yok (tatil).</div>`;
-  const sev = sinif[0], b = benim(sev, h);
+  const sev = sinif[0], b = benim(sev, h), hs = sonrakiHafta(sev, h), bs = benim(sev, hs);
   return `<div class="kz"><b>${b?.konu ? 'Benim konum ★' : 'Konu'}</b>${esc(b?.konu || konu(h))}</div>
     ${b?.malzeme ? `<div class="kz"><b>Malzeme</b>${esc(b.malzeme)}</div>` : ''}
+    ${bs?.konu ? `<div class="kz"><b>Haftaya konum ★ · ${esc(hs.hafta)}</b>${esc(bs.konu)}</div>` : ''}
     <div class="kz"><b>Kazanım</b>${esc(basitKazanim(sev, h))}</div>`;
 }
 
@@ -308,11 +311,20 @@ const SEKMELER = [
   {k:'plan',     ad:'Plan',     ic:'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 19.5A2.5 2.5 0 016.5 17H20V3H6.5A2.5 2.5 0 004 5.5z"/><path d="M4 19.5A2.5 2.5 0 006.5 22H20v-5"/></svg>'},
 ];
 let yigin = [];   // [{v, p}]
+// Notlarda yedeği alınmamış değişiklik varsa günde en fazla bir kez paylaşım menüsünü açar.
+// (Telefon, dokunuş olmadan dosya paylaşımına izin vermediği için gezinme anında çağrılır.)
+let yedekSorulanGun = null;   // menü kapatılırsa aynı gün tekrar sormamak için
+function notYedekKontrol() {
+  const bugun = bugunStr();
+  if (!S.yedeksiz || S.sonYedek === bugun || yedekSorulanGun === bugun) return;
+  yedekSorulanGun = bugun; yedekAl();
+}
 function git(v, p = {}, yeni = true) {
+  notYedekKontrol();
   if (yeni) yigin.push({v, p}); else yigin = [{v, p}];
   ciz();
 }
-function geri() { if (yigin.length > 1) { yigin.pop(); ciz(); } }
+function geri() { if (yigin.length > 1) { notYedekKontrol(); yigin.pop(); ciz(); } }
 function ciz() {
   const {v, p} = yigin[yigin.length - 1];
   const sekme = SEKMELER.find(s => s.k === v) ? v : (yigin[0]?.v);
@@ -537,6 +549,7 @@ function notYaz(el) {
   const d = S.notlar[DONEM] ||= {}, s = d[NOT_SINIF] ||= {}, o = s[el.dataset.no] ||= {};
   if (v) o[el.dataset.k] = v; else delete o[el.dataset.k];
   kaydet('notlar');
+  if (!S.yedeksiz) { S.yedeksiz = true; kaydet('yedeksiz'); }
   const ogr = ogrenciler(NOT_SINIF), dolu = doluSay(s, ogr, girisBul().alanlar);
   const b = document.querySelector('.card .badge'); if (b) { b.textContent = `${dolu}/${ogr.length}`; b.classList.toggle('ok', dolu === ogr.length); }
 }
@@ -638,13 +651,17 @@ GORUNUM.plan = () => {
 function planDuzenle(sev, no) {
   const h = planHafta(sev, no); if (!h) return;
   const b = S.benimPlan[sev]?.[no] || {}, o = oneri(sev, h);
+  const hs = sonrakiHafta(sev, h), bs = benim(sev, hs) || {};
   sheet(`<h3>${sev}. sınıf · ${esc(h.hafta)}</h3>
     <div class="sub">${esc(h.tarih)} · Resmî konu: ${esc(konu(h))}</div>
+    <div class="sub" style="margin-top:4px">Yazdıkların tüm ${sev}. sınıf şubelerinde görünür.</div>
     <div class="note" style="margin-top:10px"><div class="d">Kazanım</div>${esc(basitKazanim(sev, h))}</div>
     <label class="lab">Benim konum</label>
     <textarea id="bpKonu" style="min-height:70px" placeholder="Boş bırakırsan resmî konu görünür">${esc(b.konu || '')}</textarea>
     <label class="lab">Malzeme</label>
     <input class="inp" id="bpMalzeme" placeholder="Örn. Sulu boya, fırça, su kabı" value="${esc(b.malzeme || '')}">
+    ${hs ? `<label class="lab">Haftaya konum · ${esc(hs.hafta)}</label>
+    <textarea id="bpHaftaya" style="min-height:70px" placeholder="Resmî konu: ${esc(konu(hs))}">${esc(bs.konu || '')}</textarea>` : ''}
     ${o ? `<div class="note" style="margin-top:12px"><div class="d">Önerim</div>${esc(o.e)}${o.m ? `\nMalzeme: ${esc(o.m)}` : ''}
       <div class="btnrow" style="margin-top:8px"><button class="btn" onclick="oneriDoldur('${sev}',${no})">Önerimi kutulara yaz</button></div></div>` : ''}
     <div class="btnrow"><button class="btn solid" style="flex:1" onclick="planKaydet('${sev}',${no})">Kaydet</button><button class="btn" onclick="kapatSheet()">Vazgeç</button></div>`);
@@ -660,6 +677,8 @@ function planYaz(sev, no, konu, malzeme) {
   kaydet('benimPlan'); PLAN_ACIK = no;
 }
 function planKaydet(sev, no) {
+  const hs = sonrakiHafta(sev, planHafta(sev, no));
+  if (hs && $('#bpHaftaya')) { const sn = haftaNo(hs); planYaz(sev, sn, $('#bpHaftaya').value.trim(), S.benimPlan[sev]?.[sn]?.malzeme || ''); }
   planYaz(sev, no, $('#bpKonu').value.trim(), $('#bpMalzeme').value.trim());
   kapatSheet(); ciz(); toast('Kaydedildi');
 }
@@ -679,6 +698,7 @@ GORUNUM.ayarlar = () => {
       ${S.fotoSayisi ? `<button class="btn danger" onclick="fotolariSil()">Fotoğrafları sil</button>` : ''}</div></div>
     <div class="h2">Yedek</div>
     <div class="card">Yedek; listeleri, notları, yoklamayı, ödevleri, öğrenci notlarınızı ve kendi planınızı içerir. <b>Fotoğraflar yedeğe konmaz.</b>
+      <div class="sub" style="margin-top:6px">Notlarda değişiklik yaptığınız gün, yedek menüsü günde bir kez kendiliğinden açılır. Mail, Drive ya da "Dosyalara Kaydet" ile telefon dışına kaydederseniz uygulama silinse de yedek kalır.</div>
       <div class="sub" style="margin-top:6px">Son yedek: ${S.sonYedek ? tarihYaz(S.sonYedek) : 'hiç alınmadı'}</div>
       <div class="btnrow"><button class="btn solid" onclick="yedekAl()">Yedek al</button><button class="btn" onclick="yedekYukle()">Yedekten geri yükle</button></div></div>
     <div class="h2">Tehlikeli bölge</div>
@@ -714,7 +734,7 @@ async function yedekAl() {
   try {
     if (navigator.canShare && navigator.canShare({files:[dosya]})) await navigator.share({files:[dosya], title:ad});
     else { const a = document.createElement('a'); a.href = URL.createObjectURL(dosya); a.download = ad; a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 5000); }
-    S.sonYedek = bugunStr(); await kaydet('sonYedek'); ciz(); toast('Yedek hazır');
+    S.sonYedek = bugunStr(); S.yedeksiz = false; await kaydet('sonYedek'); await kaydet('yedeksiz'); ciz(); toast('Yedek hazır');
   } catch (e) { if (e.name !== 'AbortError') toast('Yedek alınamadı: ' + e.message); }
 }
 async function yedekYukle() {
