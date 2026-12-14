@@ -158,7 +158,7 @@ label.lab{display:block;font-size:13px;font-weight:600;color:var(--muted);margin
 <script>
 'use strict';
 /* ================= Sabit bilgiler ================= */
-const SURUM = '1.7';
+const SURUM = '1.8';
 const SAATLER = {1:['08:30','09:10'],2:['09:25','10:05'],3:['10:20','11:00'],4:['11:15','11:55'],5:['12:25','13:05'],6:['13:20','14:00'],7:['14:15','14:55']};
 const PROGRAM = {
   1:{1:'5/D',2:'7/E',3:'7/A',5:'8/A',6:'7/C',7:'8/B'},
@@ -203,14 +203,18 @@ const DB = (() => {
   };
 })();
 
-const ANAHTARLAR = ['ogrenciler','notlar','yoklama','ogrNot','odevler','kaldik','benimPlan','sonYedek','yedeksiz'];
-const YEDEK_ANAHTARLAR = ANAHTARLAR.filter(k => k !== 'sonYedek' && k !== 'yedeksiz');
+const ANAHTARLAR = ['ogrenciler','notlar','yoklama','ogrNot','odevler','kaldik','benimPlan','sonYedek','yedeksiz','otoYedek','otoBekleyen'];
+const YEDEK_DISI = ['sonYedek','yedeksiz','otoYedek','otoBekleyen'];   // yedek dosyasına girmeyen durum bilgileri
+const YEDEK_ANAHTARLAR = ANAHTARLAR.filter(k => !YEDEK_DISI.includes(k));
 const S = {};   // bellekteki veriler
 async function yukle() {
-  for (const k of ANAHTARLAR) S[k] = (await DB.get('kv', k)) ?? (k === 'odevler' ? [] : k === 'sonYedek' ? null : k === 'yedeksiz' ? false : {});
+  for (const k of ANAHTARLAR) S[k] = (await DB.get('kv', k)) ?? (k === 'odevler' ? [] : k === 'sonYedek' ? null : (k === 'yedeksiz' || k === 'otoBekleyen') ? false : {});
   S.fotoSayisi = await DB.count('foto');
 }
-function kaydet(k) { return DB.set('kv', k, S[k]).catch(e => toast('Kaydedilemedi: ' + e.message)); }
+function kaydet(k) {
+  if (YEDEK_ANAHTARLAR.includes(k)) otoYedekPlanla();
+  return DB.set('kv', k, S[k]).catch(e => toast('Kaydedilemedi: ' + e.message));
+}
 
 /* ================= Yardımcılar ================= */
 const $ = s => document.querySelector(s);
@@ -317,6 +321,7 @@ let yedekSorulanGun = null;   // menü kapatılırsa aynı gün tekrar sormamak 
 function notYedekKontrol() {
   const bugun = bugunStr();
   if (!S.yedeksiz || S.sonYedek === bugun || yedekSorulanGun === bugun) return;
+  if (S.otoYedek?.url && !S.otoYedek.hata) return;   // otomatik yedek çalışıyorsa menüye gerek yok
   yedekSorulanGun = bugun; yedekAl();
 }
 function git(v, p = {}, yeni = true) {
@@ -696,6 +701,13 @@ GORUNUM.ayarlar = () => {
     <div class="card">${sinifSay ? `<b>${sinifSay}</b> şube, <b>${ogrSay}</b> öğrenci, <b>${S.fotoSayisi}</b> fotoğraf yüklü.` : 'Henüz liste yüklenmedi.'}
       <div class="btnrow"><button class="btn solid" onclick="listeYukle()">Liste dosyası yükle</button>
       ${S.fotoSayisi ? `<button class="btn danger" onclick="fotolariSil()">Fotoğrafları sil</button>` : ''}</div></div>
+    <div class="h2">Otomatik yedek (Google Drive)</div>
+    <div class="card">${S.otoYedek?.url
+        ? `<b>Açık.</b> Son otomatik yedek: ${S.otoYedek.son ? tarihSaat(S.otoYedek.son) : 'henüz yok'}
+           ${S.otoYedek.hata ? `<div class="sub" style="color:var(--red);margin-top:4px">Son deneme olmadı: ${esc(S.otoYedek.hata)}. İnternet gelince yeniden denenir.</div>` : ''}`
+        : 'Kapalı. Alıcı adresini yapıştırırsanız, değişiklik yaptıkça yedek Drive\'daki "Derslerim Yedek" klasörüne kendiliğinden gider.'}
+      <input class="inp" id="otoUrl" style="margin-top:10px" autocomplete="off" placeholder="https://script.google.com/macros/s/…" value="${esc(S.otoYedek?.url || '')}">
+      <div class="btnrow"><button class="btn solid" onclick="otoYedekKaydet()">Kaydet ve dene</button></div></div>
     <div class="h2">Yedek</div>
     <div class="card">Yedek; listeleri, notları, yoklamayı, ödevleri, öğrenci notlarınızı ve kendi planınızı içerir. <b>Fotoğraflar yedeğe konmaz.</b>
       <div class="sub" style="margin-top:6px">Notlarda değişiklik yaptığınız gün, yedek menüsü günde bir kez kendiliğinden açılır. Mail, Drive ya da "Dosyalara Kaydet" ile telefon dışına kaydederseniz uygulama silinse de yedek kalır.</div>
@@ -727,16 +739,57 @@ function yedekHatirlat() {
   if (!S.sonYedek) return true;
   return (Date.now() - new Date(S.sonYedek).getTime()) > 7 * 864e5;
 }
-async function yedekAl() {
+function yedekIcerik() {
   const veri = {}; for (const k of YEDEK_ANAHTARLAR) veri[k] = S[k];
+  return JSON.stringify({tur:'derslerim-yedek', surum:1, tarih:new Date().toISOString(), veri});
+}
+async function yedekAl() {
   const ad = `derslerim-yedek-${bugunStr()}.json`;
-  const dosya = new File([JSON.stringify({tur:'derslerim-yedek', surum:1, tarih:new Date().toISOString(), veri})], ad, {type:'application/json'});
+  const dosya = new File([yedekIcerik()], ad, {type:'application/json'});
   try {
     if (navigator.canShare && navigator.canShare({files:[dosya]})) await navigator.share({files:[dosya], title:ad});
     else { const a = document.createElement('a'); a.href = URL.createObjectURL(dosya); a.download = ad; a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 5000); }
     S.sonYedek = bugunStr(); S.yedeksiz = false; await kaydet('sonYedek'); await kaydet('yedeksiz'); ciz(); toast('Yedek hazır');
   } catch (e) { if (e.name !== 'AbortError') toast('Yedek alınamadı: ' + e.message); }
 }
+/* ---------- Otomatik yedek: değişiklikten birkaç saniye sonra Drive'daki alıcıya (Apps Script) gönderir ---------- */
+// Alıcı adresi gizli anahtarı içerir; koda değil yalnızca bu telefondaki ayarlara yazılır.
+let otoZaman = null, otoGidiyor = false, otoSayac = 0;
+const tarihSaat = iso => { const d = new Date(iso); return `${d.getDate()} ${AYLAR[d.getMonth()]} ${String(d.getHours()).padStart(2,'0')}:${String(d.getMinutes()).padStart(2,'0')}`; };
+function otoYedekPlanla() {
+  if (!S.otoYedek?.url) return;
+  otoSayac++;
+  if (!S.otoBekleyen) { S.otoBekleyen = true; DB.set('kv', 'otoBekleyen', true); }
+  clearTimeout(otoZaman); otoZaman = setTimeout(otoYedekGonder, 3000);
+}
+async function otoYedekGonder(elle = false) {
+  const url = S.otoYedek?.url; if (!url || otoGidiyor) return;
+  clearTimeout(otoZaman); otoGidiyor = true;
+  const sayac = otoSayac;
+  try {
+    const r = await fetch(url, {method:'POST', headers:{'Content-Type':'text/plain;charset=utf-8'},
+      body: JSON.stringify({ad: `derslerim-yedek-${bugunStr()}.json`, icerik: yedekIcerik()})});
+    const j = await r.json();
+    if (!j.ok) throw new Error(j.hata || 'alıcı kabul etmedi');
+    S.otoYedek = {...S.otoYedek, son: new Date().toISOString(), hata: null};
+    if (sayac === otoSayac) { S.otoBekleyen = false; S.sonYedek = bugunStr(); S.yedeksiz = false; }
+    for (const k of ['otoYedek','otoBekleyen','sonYedek','yedeksiz']) await DB.set('kv', k, S[k]);
+    if (elle) toast("Drive'a yedeklendi");
+  } catch (e) {
+    S.otoYedek = {...S.otoYedek, hata: e.message === 'Failed to fetch' || e.message === 'Load failed' ? 'bağlantı kurulamadı' : e.message};
+    await DB.set('kv', 'otoYedek', S.otoYedek);
+    if (elle) toast('Yedek gitmedi: ' + S.otoYedek.hata);
+  } finally { otoGidiyor = false; }
+  if (S.otoBekleyen && sayac !== otoSayac) otoYedekPlanla();   // gönderim sırasında yeni değişiklik olduysa
+  if (elle) ciz();
+}
+async function otoYedekKaydet() {
+  const url = $('#otoUrl').value.trim();
+  if (url && !/^https:\/\/script\.google\.com\/macros\/s\/[\w-]+\/exec\?k=[\w-]+$/.test(url)) return toast('Adres doğru görünmüyor, tamamını yapıştırın');
+  S.otoYedek = url ? {url} : {}; await DB.set('kv', 'otoYedek', S.otoYedek);
+  if (url) await otoYedekGonder(true); else { ciz(); toast('Otomatik yedek kapatıldı'); }
+}
+
 async function yedekYukle() {
   const j = await jsonOku(); if (!j) return;
   if (j.tur !== 'derslerim-yedek' || !j.veri) return toast('Bu bir Derslerim yedeği değil');
@@ -754,6 +807,8 @@ async function hepsiniSil() {
 (async () => {
   try { await yukle(); } catch (e) { document.body.innerHTML = `<div class="empty">Veriler açılamadı: ${esc(e.message)}</div>`; return; }
   navigator.storage?.persist?.();
+  if (S.otoBekleyen) otoYedekGonder();   // önceki açılışta gönderilemeyen değişiklik
+  document.addEventListener('visibilitychange', () => { if (document.hidden && S.otoBekleyen) otoYedekGonder(); });
   git('bugun', {}, false);
   setInterval(() => { if (yigin[yigin.length-1]?.v === 'bugun' && !$('#ov')) ciz(); }, 30000);
   if ('serviceWorker' in navigator && location.protocol === 'https:') navigator.serviceWorker.register('sw.js');
